@@ -1,0 +1,4 @@
+EXPORTS
+    luaopen_SkipIntro
+    lua_SkipIntro_Apply
+    lua_SkipIntro_Status

@@ -1,0 +1,21 @@
+# Build and packaged output
+build/
+dist/
+
+# Compiler and linker artifacts
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+
+# Runtime diagnostics
+*.log
+
+# IDE and OS metadata
+.vs/
+.vscode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
