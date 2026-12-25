@@ -52,7 +52,7 @@ if not exist "%SDK_RC%" (
 set "INCLUDE=%VC_INC%;%SDK_ROOT%\Include\%SDK_VER%\ucrt;%SDK_ROOT%\Include\%SDK_VER%\um;%SDK_ROOT%\Include\%SDK_VER%\shared"
 set "LIB=%VC_LIB%;%SDK_ROOT%\Lib\%SDK_VER%\ucrt\x64;%SDK_ROOT%\Lib\%SDK_VER%\um\x64"
 
-echo [1/3] Compiling SkipIntro.dll (Windows SDK %SDK_VER%, static /MT)...
+echo [1/4] Compiling SkipIntro.dll (Windows SDK %SDK_VER%, static /MT)...
 "%SDK_RC%" /nologo /fo "%BUILD%\version.res" "%ROOT%src\version.rc"
 if errorlevel 1 exit /b 1
 
@@ -71,12 +71,32 @@ if errorlevel 1 exit /b 1
     kernel32.lib
 if errorlevel 1 exit /b 1
 
-echo [2/3] Staging UE4SS files into dist\SkipIntro\...
+echo [2/4] Staging UE4SS files into dist\SkipIntro\...
 copy /y "%MODSRC%\enabled.txt" "%DIST%\enabled.txt" >nul
 copy /y "%MODSRC%\SkipIntro.ini" "%DIST%\SkipIntro.ini" >nul
 copy /y "%MODSRC%\Scripts\main.lua" "%DIST%\Scripts\main.lua" >nul
 
-echo [3/3] Verifying import surface...
+echo [3/4] Building and running offline tests...
+"%MSVC_CL%" /nologo /O2 /MT /W4 /WX /EHsc /GR- ^
+    /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS ^
+    /Fo"%BUILD%\test_core.obj" /Fe"%BUILD%\test_core.exe" ^
+    "%ROOT%tests\test_core.cpp" kernel32.lib
+if errorlevel 1 exit /b 1
+
+set "IMAGE_PATH=%~1"
+if "%IMAGE_PATH%"=="" set "IMAGE_PATH=%AC7_IMAGE_BIN%"
+if not "%IMAGE_PATH%"=="" (
+    if exist "%IMAGE_PATH%" (
+        "%BUILD%\test_core.exe" "%IMAGE_PATH%"
+    ) else (
+        "%BUILD%\test_core.exe"
+    )
+) else (
+    "%BUILD%\test_core.exe"
+)
+if errorlevel 1 exit /b 1
+
+echo [4/4] Verifying import surface...
 set "DUMPBIN="
 for /f "delims=" %%D in ('where dumpbin.exe 2^>nul') do set "DUMPBIN=%%D"
 if not defined DUMPBIN if exist "C:\Program Files (x86)\Microsoft Visual Studio 14.0\VC\bin\amd64\dumpbin.exe" (

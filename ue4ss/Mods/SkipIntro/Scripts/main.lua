@@ -1,4 +1,4 @@
--- SkipIntro v0.1.0 by sincerity2103
+-- SkipIntro v1.1.0 by sincerity2103
 -- Thin UE4SS v3 shim: locate the live CopyrightWidget on the game thread,
 -- then ask the native DLL to advance it to AC7's own loader-wait state.
 

@@ -1,4 +1,4 @@
-// SkipIntro v0.1.0 by sincerity2103
+// SkipIntro v1.1.0 by sincerity2103
 //
 // Advances Ace Combat 7's native CopyrightWidget logo sequence to the same
 // "visual sequence complete; wait for loader" state used by the stock game.
@@ -14,10 +14,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+
+#include "config.h"
 
 namespace {
 
-constexpr const wchar_t* kVersion = L"0.1.0";
+constexpr const wchar_t* kVersion = L"1.1.0";
 
 constexpr std::uintptr_t kCopyrightTickRva = 0x00656FC0u;
 constexpr std::uintptr_t kVisualEndRva     = 0x0065724Du;
@@ -53,6 +56,8 @@ struct State {
     bool initialized{};
     bool enabled{true};
     bool verbose{true};
+    bool hasOutdatedIni{};
+    std::string outdatedDetail;
     bool buildVerified{};
     bool applied{};
     bool permanentFailure{};
@@ -111,30 +116,6 @@ void Log(const char* text, bool force = false) {
     FlushFileBuffers(g.log);
 }
 
-bool ReadPeIdentity(
-    const unsigned char* base,
-    std::uint32_t& stamp,
-    std::uint32_t& sizeOfImage)
-{
-    if (!base) {
-        return false;
-    }
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
-        dos->e_lfanew < 0x40 || dos->e_lfanew > 0x1000) {
-        return false;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE ||
-        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return false;
-    }
-    stamp = nt->FileHeader.TimeDateStamp;
-    sizeOfImage = nt->OptionalHeader.SizeOfImage;
-    return true;
-}
-
 bool IsReadable(const void* address, std::size_t length) {
     if (!address || length == 0) {
         return false;
@@ -158,6 +139,33 @@ bool IsReadable(const void* address, std::size_t length) {
         }
         cursor = regionEnd;
     }
+    return true;
+}
+
+bool ReadPeIdentity(
+    const unsigned char* base,
+    std::uint32_t& stamp,
+    std::uint32_t& sizeOfImage)
+{
+    if (!base || !IsReadable(base, sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        dos->e_lfanew < 0x40 || dos->e_lfanew > 0x1000) {
+        return false;
+    }
+    if (!IsReadable(base + dos->e_lfanew, sizeof(IMAGE_NT_HEADERS64))) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return false;
+    }
+    stamp = nt->FileHeader.TimeDateStamp;
+    sizeOfImage = nt->OptionalHeader.SizeOfImage;
     return true;
 }
 
@@ -209,12 +217,31 @@ void ResolvePathsAndConfig() {
     lstrcpyW(logPath, modulePath);
     lstrcatW(logPath, L"SkipIntro.log");
 
-    g.enabled = GetPrivateProfileIntW(L"SkipIntro", L"SkipLogos", 1, iniPath) != 0;
-    g.verbose = GetPrivateProfileIntW(L"SkipIntro", L"VerboseLogging", 1, iniPath) != 0;
-
     g.log = CreateFileW(
         logPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    skip_intro::Config cfg;
+    HANDLE hIni = CreateFileW(
+        iniPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hIni != INVALID_HANDLE_VALUE) {
+        std::string text;
+        char buf[4096];
+        DWORD bytesRead = 0;
+        while (ReadFile(hIni, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+            text.append(buf, bytesRead);
+            if (text.size() > 64u * 1024u) {
+                break;
+            }
+        }
+        CloseHandle(hIni);
+        skip_intro::ParseIniText(text, cfg);
+    }
+    g.enabled        = cfg.skipLogos;
+    g.verbose        = cfg.verboseLog;
+    g.hasOutdatedIni = cfg.hasOutdatedIni;
+    g.outdatedDetail = cfg.outdatedDetail;
 }
 
 bool Initialize() {
@@ -224,7 +251,13 @@ bool Initialize() {
     g.initialized = true;
     g.gameBase = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
     ResolvePathsAndConfig();
-    Log("SkipIntro v0.1.0 initializing");
+    Log("SkipIntro v1.1.0 initializing", true);
+    if (g.hasOutdatedIni) {
+        const std::string warn =
+            "WARN: Outdated SkipIntro.ini detected (" + g.outdatedDetail +
+            ") — please replace SkipIntro.ini with v1.1.0 (use [General], SkipLogos, VerboseLog).";
+        Log(warn.c_str(), true);
+    }
 
     if (!g.enabled) {
         CopyStatus("disabled by SkipIntro.ini");

@@ -14,7 +14,7 @@ This first candidate skips AC7's timed startup logo presentation while preservin
 | CRIWARE / Wwise logo | Skipped by advancing the native logo sequence |
 | Copyright / warning presentation in the same widget | Expected to be skipped with the sequence; needs in-game confirmation |
 | Loading needed before title | **Not bypassed**; AC7 continues its native loader wait |
-| “Press any button” title screen | **Not skipped in v0.1.0** |
+| “Press any button” title screen | **Not skipped in v1.1.0** |
 | Campaign briefings, mission intros, IGCs, replays | Not affected |
 
 ## Why this mechanism
@@ -83,7 +83,7 @@ to:
     main.lua
 ```
 
-`SkipLogos=1` and `VerboseLogging=1` are enabled by default.
+`SkipLogos = 1` and `VerboseLog = 1` under `[General]` are enabled by default in `SkipIntro.ini` (upgrading from v1.0? Replace `SkipIntro.ini` — `[SkipIntro]` and `VerboseLogging` were renamed to `[General]` and `VerboseLog` in v1.1.0).
 
 ## Building
 
@@ -93,7 +93,7 @@ Run:
 build.bat
 ```
 
-The script follows sibling project conventions: MSVC x64, static CRT (`/MT`), staged `dist\SkipIntro\`, and an optional dependency report when `dumpbin.exe` is on `PATH`.
+The script follows sibling project conventions: MSVC x64, static CRT (`/MT`), staged `dist\SkipIntro\`, offline unit + optional `ac7_image.bin` signature tests (`tests\test_core.cpp`), and an optional dependency report when `dumpbin.exe` is on `PATH`.
 
 ## Diagnostics
 
@@ -113,7 +113,7 @@ Test from a fully closed game:
 1. Launch with the mod enabled.
 2. Confirm BNE, BNS/ACES, Unreal, CRI/Wwise, and copyright/warning visuals are absent or reduced to at most an early flash.
 3. Confirm the game still reaches the title screen and save/profile loading works.
-4. Confirm the title still waits for player input (expected in v0.1.0).
+4. Confirm the title still waits for player input (expected in v1.1.0).
 5. Check `SkipIntro.log` for `STARTUP_LOGOS_SKIPPED_NATIVE_WAIT`.
 6. Restart once with `SkipLogos=0` and confirm normal startup returns.
 
@@ -133,7 +133,7 @@ Not yet confirmed:
 - A command-line or console-variable-only skip for AC7's widget-driven logos.
 - Whether every regional warning variant disappears before one visible frame.
 
-For those reasons v0.1.0 deliberately does not synthesize title input, call Blueprint `ExecuteUbergraph`, or jump directly to `MainMenu`.
+For those reasons v1.1.0 deliberately does not synthesize title input, call Blueprint `ExecuteUbergraph`, or jump directly to `MainMenu`.
 
 ## License
 
