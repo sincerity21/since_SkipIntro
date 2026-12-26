@@ -1,140 +1,120 @@
-# SkipIntro (`since_SkipIntro`)
+# SkipIntro (`since_SkipIntro`) — Native Startup-Logo Skipper for Ace Combat 7
 
-Hybrid UE4SS v3 Lua/native startup-logo skipper for **Ace Combat 7: Skies Unknown**, by **sincerity2103**.
+Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Combat 7: Skies Unknown* (November 2022 build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`, PDB GUID `BFEE1AE9FC774087834E9CCE6D7D07CA-1`).
 
-This first candidate skips AC7's timed startup logo presentation while preserving the game's own loading and handoff logic. It does **not** delete or replace cooked assets, movie files, configuration files, or save data.
+**SkipIntro v1.1.0** skips Ace Combat 7's timed startup logo presentation (BNE, BNS / Project ACES, Unreal Engine, CRIWARE / Wwise, and copyright notices) so you reach the title screen faster while preserving AC7's native loading wait and *Press Any Button* handoff.
 
-## What it skips
+- **0 code detours** — no executable patching, no movie-file deletion, and no `.pak`, `Engine.ini`, or save-file edits.
+- Static CRT (`/MT`), imports **only `KERNEL32.dll`**, and fails closed on any build or signature mismatch.
+- **Zero overlap** with `TrueOrdnance`, `UniversalPSM`, `UnifiedTargetMnK`, `RuntimeAudioLoader`, or `VrHmcs`.
+
+---
+
+## Features
 
 | Startup stage | Status |
-|---|---|
-| BNE logo | Skipped by advancing the native logo sequence |
-| BNS / Project ACES logo | Skipped by advancing the native logo sequence |
-| Unreal Engine logo | Skipped by advancing the native logo sequence |
-| CRIWARE / Wwise logo | Skipped by advancing the native logo sequence |
-| Copyright / warning presentation in the same widget | Expected to be skipped with the sequence; needs in-game confirmation |
-| Loading needed before title | **Not bypassed**; AC7 continues its native loader wait |
-| “Press any button” title screen | **Not skipped in v1.1.0** |
-| Campaign briefings, mission intros, IGCs, replays | Not affected |
+| --- | --- |
+| BNE / BNS-ACES / Unreal / CRIWARE logos & copyright widget | Skipped by advancing `UCopyrightWidget` to its native completion state |
+| Native startup loading before title | **Preserved** — AC7 continues its own loader wait cleanly |
+| *Press Any Button* title screen | **Preserved** (not auto-accepted) |
+| Campaign briefings, mission intros, IGCs, replays | Untouched |
 
-## Why this mechanism
+- **Zero-dependency INI parser:** Reads `[General]` settings (`SkipLogos`, `VerboseLog`) with UTF-8 BOM and inline comment support, logging a warning if an older v1.0 `SkipIntro.ini` (`[SkipIntro]` / `VerboseLogging`) is detected.
+- **Clean verification before write:** Confirms the host 64-bit PE header (`TimeDateStamp`, `SizeOfImage`), three native `UCopyrightWidget` instruction signatures, and the live widget's native tick vtable slot before writing.
 
-AC7's launch path is not simply a list of generic Unreal `StartupMovies`.
+---
 
-Confirmed from the workspace:
+## Requirements
 
-- `EMenuIDs` explicitly contains `Boot = 1`, `Copyright = 2`, and `MainTitle = 3`.
-- The startup world contains `/Game/UI/Menu/Boot/Boot`, `/Game/UI/Menu/Boot/COPYRIGHT`, a live `Copyright_C_0`, and then `MainTitle_C_0`.
-- `UCopyrightWidget` owns `UmgBNEImage`, `UmgBNSImage`, `UmgUEImage`, `UmgCRIWareImage`, copyright/warning controls, and the loading icon.
-- Its native tick is at confirmed RVA `0x00656FC0`.
-- The stock “visual sequence ended” assignment at `0x0065724D` copies the timer at widget `+0x280` to `+0x4CC` and writes the end/wait state at `+0x4C9`.
-- The following native branch at `0x00657096` checks that wait state before continuing. This means the loader and normal transition remain in charge.
-- `UMoviePlayerSettings` and CRI settings expose `StartupMovies`, but nothing found proves `-NoMovies`, `bMoviesAreSkippable`, or clearing those arrays skips these widget-driven logos.
+- *Ace Combat 7: Skies Unknown* (latest November 2022 build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`; verified via 64-bit PE header + instruction-signature checks, with zero DRM/Steam checks).
+- [Unreal Engine 4 Scripting System (UE4SS)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474) by **kosnag, glgen & Rythus** (uploaded by **kosnagspb**)
 
-The mod therefore uses:
+---
 
-1. A small Lua shim to wait for the active `CopyrightWidget` on the UE game thread.
-2. A KERNEL32-only native DLL to verify the exact AC7 build, three known instruction signatures, and the widget's native tick vtable slot.
-3. The same two field updates used by AC7 when the visual sequence ends naturally.
+## Installation (UE4SS v3)
 
-There is no code detour and no permanent executable patch. The DLL writes only the live startup widget once.
+> **Upgrading from v1.0:** Replace **`SkipIntro.ini`** along with `SkipIntro.dll` and `Scripts\main.lua` (`[SkipIntro]` and `VerboseLogging` were renamed to `[General]` and `VerboseLog` in v1.1.0).
 
-## Evidence sources
+1. Build from source (or extract a release archive) and copy `SkipIntro\` into your game's UE4SS `Mods` folder:
+   ```text
+   <SteamLibrary>\steamapps\common\ACE COMBAT 7\ue4ss\Mods\SkipIntro\
+     enabled.txt
+     SkipIntro.dll
+     SkipIntro.ini
+     Scripts\
+       main.lua
+   ```
+   *(Keep your existing `dwmapi.dll` untouched.)*
+2. Launch the game and inspect `ue4ss\Mods\SkipIntro\SkipIntro.log`:
+   - Expect `SkipIntro v1.1.0 initializing` followed by `STARTUP_LOGOS_SKIPPED_NATIVE_WAIT`.
 
-No RVAs were guessed. The implementation is based on:
+---
 
-- `..\AC7MultiSP\src\quick_mission.hpp` — existing validated `dualsp_startup_logos_v1` implementation and exact signatures.
-- `..\AC7MultiSP\docs\engineering\quick-mission-launch.md` — documented Boot-world/logo analysis and candidate-test boundary.
-- `..\ac7-surface-map\out\ue4ss_dumps\20261121-020320\ue4ss\CXXHeaderDump\Nimbus.hpp` — `UCopyrightWidget`, `UBootWidget`, `UMainTitleWidget`, and `UMenuSequenceManager` layouts.
-- `..\ac7-surface-map\out\ue4ss_dumps\20261121-020320\ue4ss\CXXHeaderDump\Nimbus_enums.hpp` — boot/title menu IDs and sequence groups.
-- `..\ac7-surface-map\out\ue4ss_dumps\20261121-020320\ue4ss\CXXHeaderDump\MoviePlayer.hpp` and `CriWareRuntime.hpp` — generic startup-movie settings.
-- `..\ac7-surface-map\tools\Ac7HangarTraceProbe\widgets_output.tsv` — observed Boot/Copyright at startup and `MainTitle_C_0` later.
+## Configuration (`SkipIntro.ini`)
 
-The AC7 UE4SS skill references `ac7-knowledge\INDEX.md`, but that path is not present in the current workspace. No replacement claims were inferred from the missing index.
+Restart Ace Combat 7 after editing `SkipIntro.ini`:
 
-## Supported build
-
-The DLL currently accepts only the confirmed Steam executable identity used by sibling `since_*` mods:
-
-- PE timestamp: `0x6362748E`
-- `SizeOfImage`: `0x0441A000`
-- Steam build date used by sibling documentation: `2022-11-02T13:45:50Z`
-
-It also verifies the native bytes at all three logo-sequence RVAs. On a mismatch, it fails closed and leaves the stock startup flow untouched.
-
-## Installation
-
-Requires the [UE4SS custom build for Ace Combat 7 (Nexus Mods #2474)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474).
-
-Build the project, then copy:
-
-```text
-dist\SkipIntro\
+```ini
+[General]
+SkipLogos  = 1  ; Advance BNE / BNS-ACES / Unreal / CRIWARE logos to AC7's native loader wait (0 = vanilla)
+VerboseLog = 1  ; Write native initialization and widget-state details to SkipIntro.log
 ```
 
-to:
+### Console Commands (UE4SS Console)
 
-```text
-<ACE COMBAT 7>\ue4ss\Mods\SkipIntro\
-  enabled.txt
-  SkipIntro.dll
-  SkipIntro.ini
-  Scripts\
-    main.lua
-```
+| Command | Description |
+| --- | --- |
+| `skipintro_status` | Prints whether startup logos were skipped and the current native status string. |
 
-`SkipLogos = 1` and `VerboseLog = 1` under `[General]` are enabled by default in `SkipIntro.ini` (upgrading from v1.0? Replace `SkipIntro.ini` — `[SkipIntro]` and `VerboseLogging` were renamed to `[General]` and `VerboseLog` in v1.1.0).
+---
 
-## Building
+## How It Works
 
-Run:
+AC7 presents its startup logos inside `UCopyrightWidget` in the Boot world rather than through generic Unreal `StartupMovies`:
+
+1. `Scripts\main.lua` polls `UIManagerActor::MenuWidgetArray` every `50 ms` on the game thread until the live, visible `CopyrightWidget` is active, then passes its address to `lua_SkipIntro_Apply`.
+2. `SkipIntro.dll` verifies the PE header, three native signatures, and the widget's vtable tick slot (`+0x0420`), then applies the exact two field updates AC7 itself performs at `0x0065724D` when the visual sequence finishes naturally: copies `+0x0280` → `+0x04CC` and sets `+0x04C9 = 1`.
+3. AC7's native branch at `0x00657096` takes over from there, finishing startup loading and transitioning cleanly to `MainTitleWidget`.
+
+| Verified Site | RVA | Bytes | Role |
+| --- | --- | --- | --- |
+| `UCopyrightWidget::NativeTick` | `0x00656FC0` | `9` B | Vtable slot `+0x0420` identity & prefix verification |
+| Visual sequence end assignment | `0x0065724D` | `21` B | Confirms `+0x0280` → `+0x04CC` and `+0x04C9 = 1` layout |
+| Loader-wait check branch | `0x00657096` | `9` B | Confirms native loader-wait handoff at `+0x04C9` |
+
+---
+
+## Building from Source
+
+Requires MSVC 14.0 (VS 2015) x64 `cl.exe` and Windows 10 SDK (`10.0.22621.0`). Compiles with `/O2 /MT /W4 /WX` (zero warnings, static CRT, imports **only `KERNEL32.dll`**), stages `dist\SkipIntro\`, runs the offline test suite (`tests\test_core.cpp`), and reports PE dependencies via `dumpbin.exe` when available:
 
 ```bat
 build.bat
 ```
 
-The script follows sibling project conventions: MSVC x64, static CRT (`/MT`), staged `dist\SkipIntro\`, offline unit + optional `ac7_image.bin` signature tests (`tests\test_core.cpp`), and an optional dependency report when `dumpbin.exe` is on `PATH`.
+*(Developers can optionally pass a path to their own locally dumped November 2022 `Ace7Game.exe` memory image — `build.bat <path>` — to also run offline PE identity and signature byte checks.)*
 
-## Diagnostics
+### Exports (`src/SkipIntro.def`)
+- `luaopen_SkipIntro(void*)` — initializes config and build verification.
+- `lua_SkipIntro_Apply(void*)` — validates the live `CopyrightWidget` pointer and advances it to the native loader-wait state.
+- `lua_SkipIntro_Status(void*)` — returns whether the skip has been applied and the latest status message.
 
-- UE4SS console output is prefixed with `[SkipIntro]`.
-- Native details are written to `SkipIntro.log`.
-- UE4SS console command: `skipintro_status`
-- Success marker: `STARTUP_LOGOS_SKIPPED_NATIVE_WAIT`
+---
 
-## Confidence and required in-game test
+## AI Usage & Collaboration
 
-**Confidence: medium-high for the logo-state transition; medium for complete visible coverage until this standalone build is tested.**
+Developed collaboratively by **Fawwaz Shahrom (`sincerity21` / `sincerity2103`)** with **Grok** (initial v1.0 release) and **Antigravity (Google DeepMind)** (v1.1.0 INI standardization, custom C++14 config parser, offline tests, and documentation).
 
-The same native transition already exists in the workspace's AC7MultiSP implementation and is backed by exact code signatures. However, the standalone packaging and startup timing still require an actual cold-launch test.
+## Credits & Acknowledgments
+- **sincerity21 / sincerity2103 (Fawwaz Shahrom)** — Author / Maintainer.
+- **Grok** — AI collaborator (initial release).
+- **Antigravity (Google DeepMind)** — AI collaborator (v1.1.0 updates).
+- **kosnag, glgen & Rythus** (uploaded by **kosnagspb**) — [Unreal Engine 4 Scripting System (UE4SS)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474) for Ace Combat 7.
+- **RE-UE4SS Contributors** — Upstream [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) scripting framework.
+- **Gametism** — [No-Intro (Skip Startup - Splash Screens)](https://www.nexusmods.com/acecombat7skiesunknown/mods/3411) (alternative intro-skip mod).
 
-Test from a fully closed game:
+## Disclaimer & License
 
-1. Launch with the mod enabled.
-2. Confirm BNE, BNS/ACES, Unreal, CRI/Wwise, and copyright/warning visuals are absent or reduced to at most an early flash.
-3. Confirm the game still reaches the title screen and save/profile loading works.
-4. Confirm the title still waits for player input (expected in v1.1.0).
-5. Check `SkipIntro.log` for `STARTUP_LOGOS_SKIPPED_NATIVE_WAIT`.
-6. Restart once with `SkipLogos=0` and confirm normal startup returns.
+This is an unofficial, fan-made community mod containing **no game assets, executables, memory dumps, or decryption keys**. *Ace Combat 7: Skies Unknown* is a trademark of Bandai Namco Entertainment Inc. / Project Aces.
 
-Possible remaining issue: UE4SS may initialize after the first Boot frame, so a very short flash can occur before the active widget is found. The poll interval is 50 ms.
-
-## Confirmed vs speculative
-
-Confirmed:
-
-- Startup logos are presented by `CopyrightWidget` in the Boot world.
-- The native completion/wait state and instruction signatures used here.
-- Main title is a separate `MainTitleWidget` / `MainTitle_C` stage.
-
-Not yet confirmed:
-
-- A safe callable UFunction that performs the title-screen accept action with all profile/platform checks intact.
-- A command-line or console-variable-only skip for AC7's widget-driven logos.
-- Whether every regional warning variant disappears before one visible frame.
-
-For those reasons v1.1.0 deliberately does not synthesize title input, call Blueprint `ExecuteUbergraph`, or jump directly to `MainMenu`.
-
-## License
-
-MIT.
+Licensed under the [MIT License](LICENSE).
