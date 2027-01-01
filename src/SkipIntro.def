@@ -1,4 +1,7 @@
 EXPORTS
+    SkipIntro_Init
+    SkipIntro_Shutdown
+    SkipIntro_GetStatus
     luaopen_SkipIntro
     lua_SkipIntro_Apply
     lua_SkipIntro_Status

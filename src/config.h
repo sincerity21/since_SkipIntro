@@ -1,6 +1,6 @@
 #pragma once
 
-// Minimal zero-dependency INI configuration parser for SkipIntro v1.1.0.
+// Minimal zero-dependency INI configuration parser for SkipIntro v1.2.0.
 // Pure C++14 (no Windows API calls) for clean offline unit testing.
 
 #include <cctype>

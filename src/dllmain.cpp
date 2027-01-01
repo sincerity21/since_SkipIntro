@@ -1,30 +1,48 @@
-// SkipIntro v1.1.0 by sincerity2103
+// SkipIntro v1.2.0 by sincerity2103
 //
-// Advances Ace Combat 7's native CopyrightWidget logo sequence to the same
-// "visual sequence complete; wait for loader" state used by the stock game.
-// The Lua shim supplies the live widget address from the game thread.
+// Zero-flash, zero-loading-screen startup-logo skip for Ace Combat 7: Skies Unknown.
+// Installs 2 W^X detours (FF 25 chain-safe):
+//   1. UCopyrightWidget::OnInit — immediately after stock OnInit binds all child
+//      widgets (before OnOpen, Tick, or Frame 0), arms AC7's native loader-wait
+//      completion flags and calls UCopyrightWidget::SetPage(self, 7) to collapse
+//      all 8 logo/copyright/warning widgets and paint FadeImage solid black.
+//   2. ULevelManager::IsPreloading — fixes AC7's 1-frame preloader race where
+//      OnOpen queues MainMenu into preloader->pendingLevel (+0x80) while state
+//      (+0x9C) is still 0 (Idle) until ULevelManager::Tick runs Preloader::Tick,
+//      preventing Tick Frame 0 from launching synchronous OpenLevel and flashing
+//      AC7's SPW-tip loading screen.
 //
 // No movie files, .pak files, Engine.ini, or save data are modified.
-// Static CRT (/MT); the intended release import surface is KERNEL32.dll only.
+// Static CRT (/MT); release import surface is strictly KERNEL32.dll only.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
 #include "config.h"
+#include "portable/pe_sections.h"
+#include "portable/trampoline_v2.h"
+#include "skip_apply.h"
+#ifdef AC7_ENABLE_PORTABLE
+#include "skip_resolver.h"
+#endif
 
 namespace {
 
-constexpr const wchar_t* kVersion = L"1.1.0";
-
-constexpr std::uintptr_t kCopyrightTickRva = 0x00656FC0u;
-constexpr std::uintptr_t kVisualEndRva     = 0x0065724Du;
-constexpr std::uintptr_t kLoaderWaitRva    = 0x00657096u;
+constexpr std::uintptr_t kCopyrightOnInitRva          = 0x00656A30u;
+constexpr std::uintptr_t kCopyrightTickRva            = 0x00656FC0u;
+constexpr std::uintptr_t kVisualEndRva                = 0x0065724Du;
+constexpr std::uintptr_t kLoaderWaitRva               = 0x00657096u;
+constexpr std::uintptr_t kCopyrightSetPageRva         = 0x00657330u;
+constexpr std::uintptr_t kGameInstanceIsPreloadingRva = 0x003CE550u;
+constexpr std::uintptr_t kLevelMgrIsPreloadingRva     = 0x003D8CD0u;
 
 constexpr std::size_t kVtableCopyrightTick = 0x0420u;
 constexpr std::size_t kTimerSource         = 0x0280u;
@@ -32,10 +50,44 @@ constexpr std::size_t kIsActive            = 0x03B0u;
 constexpr std::size_t kIsFinished          = 0x03C5u;
 constexpr std::size_t kEndWaitFlags        = 0x04C9u;
 constexpr std::size_t kSequenceTimer       = 0x04CCu;
+constexpr std::size_t kPreloaderPtrOff     = 0x0038u;
+constexpr std::size_t kPreloaderStateOff   = 0x009Cu;
+constexpr std::size_t kPreloaderPendingOff = 0x0080u;
 constexpr std::size_t kCopyrightWidgetSize = 0x0540u;
 
 constexpr std::uint32_t kExpectedTimeDateStamp = 0x6362748Eu;
 constexpr std::uint32_t kExpectedSizeOfImage   = 0x0441A000u;
+
+// Exact 20-byte instruction-aligned prologue of UCopyrightWidget::OnInit (0x00656A30):
+//   48 89 5C 24 10        mov [rsp+0x10], rbx
+//   57                    push rdi
+//   48 83 EC 20           sub rsp, 0x20
+//   48 8B D9              mov rbx, rcx
+//   C6 81 2C 04 00 00 01  mov byte ptr [rcx+0x42C], 1
+constexpr std::uint8_t kOnInitPrologue[20] = {
+    0x48u, 0x89u, 0x5Cu, 0x24u, 0x10u,
+    0x57u,
+    0x48u, 0x83u, 0xECu, 0x20u,
+    0x48u, 0x8Bu, 0xD9u,
+    0xC6u, 0x81u, 0x2Cu, 0x04u, 0x00u, 0x00u, 0x01u
+};
+
+// Exact 16-byte instruction-aligned prologue of ULevelManager::IsPreloading (0x003D8CD0):
+//   33 D2                 xor edx, edx
+//   8B C2                 mov eax, edx
+//   48 89 54 24 08        mov [rsp+8], rdx
+//   48 39 91 B0 00 00 00  cmp [rcx+0xB0], rdx
+constexpr std::uint8_t kIsPreloadingPrologue[16] = {
+    0x33u, 0xD2u,
+    0x8Bu, 0xC2u,
+    0x48u, 0x89u, 0x54u, 0x24u, 0x08u,
+    0x48u, 0x39u, 0x91u, 0xB0u, 0x00u, 0x00u, 0x00u
+};
+
+constexpr unsigned char kIsPreloadingStateBytes[] = {
+    0x48, 0x8B, 0x41, 0x38,
+    0x44, 0x8B, 0x80, 0x9C, 0x00, 0x00, 0x00
+};
 
 constexpr unsigned char kTickPrefix[] = {
     0x40, 0x53, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00
@@ -49,6 +101,10 @@ constexpr unsigned char kLoaderWaitBytes[] = {
     0x80, 0xBB, 0xC9, 0x04, 0x00, 0x00, 0x00, 0x74, 0x21
 };
 
+using FnCopyrightOnInit  = void(__fastcall*)(void* self);
+using FnCopyrightSetPage = void(__fastcall*)(void* self, std::uint8_t page);
+using FnIsPreloading     = std::uint8_t(__fastcall*)(void* levelManager);
+
 struct State {
     HMODULE self{};
     unsigned char* gameBase{};
@@ -59,8 +115,29 @@ struct State {
     bool hasOutdatedIni{};
     std::string outdatedDetail;
     bool buildVerified{};
-    bool applied{};
+    bool usingPortableFallback{};
+    std::atomic<bool> applied{false};
+    std::atomic<bool> preloaderRaceHeld{false};
     bool permanentFailure{};
+
+    std::uintptr_t onInitRva{kCopyrightOnInitRva};
+    std::uintptr_t tickRva{kCopyrightTickRva};
+    std::uintptr_t setPageRva{kCopyrightSetPageRva};
+    std::uintptr_t isPreloadingRva{kLevelMgrIsPreloadingRva};
+    std::size_t timerSourceOff{kTimerSource};
+    std::size_t isActiveOff{kIsActive};
+    std::size_t isFinishedOff{kIsFinished};
+    std::size_t endWaitFlagsOff{kEndWaitFlags};
+    std::size_t sequenceTimerOff{kSequenceTimer};
+    std::size_t preloaderPtrOff{kPreloaderPtrOff};
+    std::size_t preloaderStateOff{kPreloaderStateOff};
+    std::size_t preloaderPendingOff{kPreloaderPendingOff};
+    std::size_t minWidgetSize{kCopyrightWidgetSize};
+
+    ac7p::NearTrampolinePool trampolinePool;
+    ac7p::PortableDetour     onInitDetour;
+    ac7p::PortableDetour     isPreloadingDetour;
+
     char status[160]{"not initialized"};
 };
 
@@ -117,29 +194,7 @@ void Log(const char* text, bool force = false) {
 }
 
 bool IsReadable(const void* address, std::size_t length) {
-    if (!address || length == 0) {
-        return false;
-    }
-    auto* cursor = static_cast<const unsigned char*>(address);
-    const auto* end = cursor + length;
-    if (end < cursor) {
-        return false;
-    }
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(cursor, &info, sizeof(info)) == 0 ||
-            info.State != MEM_COMMIT ||
-            (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
-            return false;
-        }
-        const auto* regionEnd =
-            static_cast<const unsigned char*>(info.BaseAddress) + info.RegionSize;
-        if (regionEnd <= cursor) {
-            return false;
-        }
-        cursor = regionEnd;
-    }
-    return true;
+    return ac7p::IsCommittedReadable(address, length);
 }
 
 bool ReadPeIdentity(
@@ -175,23 +230,280 @@ bool Matches(const unsigned char* address, const unsigned char (&expected)[N]) {
         std::memcmp(address, expected, N) == 0;
 }
 
+bool VerifyRel32Branch(std::uintptr_t siteRva, unsigned char expectedOpcode, std::uintptr_t expectedTargetRva) {
+    const unsigned char* site = g.gameBase + siteRva;
+    if (!IsReadable(site, 5u) || site[0] != expectedOpcode) {
+        return false;
+    }
+    std::int32_t disp = 0;
+    std::memcpy(&disp, site + 1, sizeof(disp));
+    const std::int64_t targetRva = static_cast<std::int64_t>(siteRva) + 5LL + static_cast<std::int64_t>(disp);
+    return targetRva == static_cast<std::int64_t>(expectedTargetRva);
+}
+
 bool VerifyBuild() {
     std::uint32_t stamp = 0;
     std::uint32_t size = 0;
-    if (!ReadPeIdentity(g.gameBase, stamp, size) ||
-        stamp != kExpectedTimeDateStamp ||
-        size != kExpectedSizeOfImage) {
-        CopyStatus("unsupported Ace7Game.exe build");
+    if (ReadPeIdentity(g.gameBase, stamp, size) &&
+        stamp == kExpectedTimeDateStamp &&
+        size == kExpectedSizeOfImage)
+    {
+        if (!Matches(g.gameBase + kCopyrightTickRva, kTickPrefix) ||
+            !Matches(g.gameBase + kVisualEndRva, kVisualEndBytes) ||
+            !Matches(g.gameBase + kLoaderWaitRva, kLoaderWaitBytes) ||
+            !VerifyRel32Branch(kLoaderWaitRva - 5u, 0xE8u, kCopyrightSetPageRva) ||
+            !VerifyRel32Branch(kLoaderWaitRva + 16u, 0xE8u, kGameInstanceIsPreloadingRva) ||
+            !VerifyRel32Branch(kGameInstanceIsPreloadingRva + 7u, 0xE9u, kLevelMgrIsPreloadingRva) ||
+            !Matches(g.gameBase + kLevelMgrIsPreloadingRva + 0x1Cu, kIsPreloadingStateBytes))
+        {
+            CopyStatus("native logo-sequence signatures do not match");
+            Log(g.status, true);
+            return false;
+        }
+        g.usingPortableFallback = false;
+        g.onInitRva             = kCopyrightOnInitRva;
+        g.tickRva               = kCopyrightTickRva;
+        g.setPageRva            = kCopyrightSetPageRva;
+        g.isPreloadingRva       = kLevelMgrIsPreloadingRva;
+        g.timerSourceOff        = kTimerSource;
+        g.isActiveOff           = kIsActive;
+        g.isFinishedOff         = kIsFinished;
+        g.endWaitFlagsOff       = kEndWaitFlags;
+        g.sequenceTimerOff      = kSequenceTimer;
+        g.preloaderPtrOff       = kPreloaderPtrOff;
+        g.preloaderStateOff     = kPreloaderStateOff;
+        g.preloaderPendingOff   = kPreloaderPendingOff;
+        g.minWidgetSize         = kCopyrightWidgetSize;
+        Log("Verified Ace7Game.exe Nov 2022 fast-path (TimeDateStamp=0x6362748E, SizeOfImage=0x0441A000)", true);
+        return true;
+    }
+
+#ifdef AC7_ENABLE_PORTABLE
+    ac7p::PeImageInfo pe;
+    if (!ac7p::ParsePeImage(g.gameBase, 0, pe)) {
+        CopyStatus("unsupported host executable (invalid 64-bit PE)");
         Log(g.status, true);
         return false;
     }
-    if (!Matches(g.gameBase + kCopyrightTickRva, kTickPrefix) ||
-        !Matches(g.gameBase + kVisualEndRva, kVisualEndBytes) ||
-        !Matches(g.gameBase + kLoaderWaitRva, kLoaderWaitBytes)) {
-        CopyStatus("native logo-sequence signatures do not match");
+    const skip_intro::ResolvedLayout resolved = skip_intro::ResolvePortableLayout(pe);
+    if (!resolved.valid) {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "portable resolver refused (%s)",
+            resolved.failReason ? resolved.failReason : "unknown");
+        CopyStatus(msg);
         Log(g.status, true);
         return false;
     }
+    g.usingPortableFallback = true;
+    g.onInitRva             = resolved.copyrightOnInitRva;
+    g.tickRva               = resolved.copyrightTickRva;
+    g.setPageRva            = resolved.copyrightSetPageRva;
+    g.isPreloadingRva       = resolved.isPreloadingRva;
+    g.timerSourceOff        = resolved.timerSourceOff;
+    g.isActiveOff           = resolved.isActiveOff;
+    g.isFinishedOff         = resolved.isFinishedOff;
+    g.endWaitFlagsOff       = resolved.endWaitFlagsOff;
+    g.sequenceTimerOff      = resolved.sequenceTimerOff;
+    g.preloaderPtrOff       = resolved.preloaderPtrOff;
+    g.preloaderStateOff     = resolved.preloaderStateOff;
+    g.preloaderPendingOff   = resolved.preloaderPendingOff;
+    g.minWidgetSize         = resolved.minWidgetSize;
+    char msg[320]{};
+    std::snprintf(
+        msg, sizeof(msg),
+        "Portable resolver matched Ace7Game.exe (TDS=0x%08X Size=0x%08X): OnInit=0x%08X Tick=0x%08X SetPage=0x%08X IsPreloading=0x%08X plOffs=(0x%X,0x%X,0x%X)",
+        static_cast<unsigned>(pe.timeDateStamp),
+        static_cast<unsigned>(pe.sizeOfImage),
+        static_cast<unsigned>(resolved.copyrightOnInitRva),
+        static_cast<unsigned>(resolved.copyrightTickRva),
+        static_cast<unsigned>(resolved.copyrightSetPageRva),
+        static_cast<unsigned>(resolved.isPreloadingRva),
+        static_cast<unsigned>(resolved.preloaderPtrOff),
+        static_cast<unsigned>(resolved.preloaderStateOff),
+        static_cast<unsigned>(resolved.preloaderPendingOff));
+    Log(msg, true);
+    return true;
+#else
+    CopyStatus("unsupported Ace7Game.exe build");
+    Log(g.status, true);
+    return false;
+#endif
+}
+
+void __fastcall Detour_CopyrightOnInit(void* self) {
+    const FnCopyrightOnInit orig = g.onInitDetour.Original<FnCopyrightOnInit>();
+    if (orig) {
+        orig(self);
+    }
+
+    if (!g.enabled || g.applied.load(std::memory_order_acquire) || !self) {
+        return;
+    }
+
+    auto* widget = static_cast<unsigned char*>(self);
+    if (!IsReadable(widget, g.minWidgetSize)) {
+        return;
+    }
+
+    const skip_intro::WidgetApplyStatus st = skip_intro::ApplyCopyrightSkipFields(
+        widget, g.timerSourceOff, g.isFinishedOff, g.endWaitFlagsOff, g.sequenceTimerOff);
+    if (st == skip_intro::WidgetApplyStatus::Applied) {
+        if (g.setPageRva != 0u) {
+            const FnCopyrightSetPage setPage =
+                reinterpret_cast<FnCopyrightSetPage>(g.gameBase + g.setPageRva);
+            setPage(self, 7u);
+        }
+        g.applied.store(true, std::memory_order_release);
+        CopyStatus("startup logos skipped on CopyrightWidget::OnInit");
+        Log("STARTUP_LOGOS_SKIPPED_ON_INIT", true);
+    } else if (st == skip_intro::WidgetApplyStatus::AlreadyArmed) {
+        g.applied.store(true, std::memory_order_release);
+        CopyStatus("startup logos already armed for native loader-wait state");
+    }
+}
+
+std::uint8_t __fastcall Detour_IsPreloading(void* levelManager) {
+    const FnIsPreloading orig = g.isPreloadingDetour.Original<FnIsPreloading>();
+    const std::uint8_t busy = orig ? orig(levelManager) : 0u;
+    if (busy != 0u || !g.enabled || !levelManager) {
+        return busy;
+    }
+
+    // Fix AC7's 1-frame preloader race: OnOpen queues MainMenu into
+    // preloader->pendingLevel (+0x80) while preloader->state (+0x9C) is still
+    // 0 (Idle) or 0xB (Complete) until ULevelManager::Tick runs Preloader::Tick.
+    // Treating that pending request as busy keeps CopyrightWidget on solid-black
+    // FadeImage until MainMenu finishes preloading, skipping the SPW-tip loading screen.
+    const auto* lm = static_cast<const unsigned char*>(levelManager);
+    if (!IsReadable(lm + g.preloaderPtrOff, sizeof(void*))) {
+        return 0u;
+    }
+    const unsigned char* preloader = nullptr;
+    std::memcpy(&preloader, lm + g.preloaderPtrOff, sizeof(preloader));
+    const std::size_t reqSize =
+        (g.preloaderStateOff + 4u > g.preloaderPendingOff + 8u)
+            ? (g.preloaderStateOff + 4u)
+            : (g.preloaderPendingOff + 8u);
+    if (!preloader || !IsReadable(preloader, reqSize)) {
+        return 0u;
+    }
+    std::uint32_t state = 0u;
+    std::uint64_t pendingLevel = 0u;
+    std::memcpy(&state, preloader + g.preloaderStateOff, sizeof(state));
+    std::memcpy(&pendingLevel, preloader + g.preloaderPendingOff, sizeof(pendingLevel));
+    if ((state == 0u || state == 0xBu) && pendingLevel != 0u) {
+        if (!g.preloaderRaceHeld.exchange(true, std::memory_order_acq_rel)) {
+            char msg[128]{};
+            std::snprintf(
+                msg, sizeof(msg),
+                "PRELOADER_RACE_HELD (state=%u, waiting for MainMenu preload before transition)",
+                static_cast<unsigned>(state));
+            Log(msg, true);
+        }
+        return 1u;
+    }
+    return 0u;
+}
+
+bool InstallHooks() {
+    if (g.onInitDetour.IsInstalled() && g.isPreloadingDetour.IsInstalled()) {
+        return true;
+    }
+    if (!g.trampolinePool.InitNear(g.gameBase, 4u)) {
+        CopyStatus("failed allocating near-trampoline pool");
+        Log(g.status, true);
+        return false;
+    }
+
+    std::uint8_t* onInitTarget       = g.gameBase + g.onInitRva;
+    std::uint8_t* isPreloadingTarget = g.gameBase + g.isPreloadingRva;
+    bool prepOnInit = false;
+    bool prepIsPreloading = false;
+
+    if (!g.usingPortableFallback) {
+        prepOnInit = g.onInitDetour.PrepareVerified(
+            g.trampolinePool,
+            onInitTarget,
+            reinterpret_cast<void*>(&Detour_CopyrightOnInit),
+            kOnInitPrologue,
+            sizeof(kOnInitPrologue),
+            true);
+        if (prepOnInit) {
+            prepIsPreloading = g.isPreloadingDetour.PrepareVerified(
+                g.trampolinePool,
+                isPreloadingTarget,
+                reinterpret_cast<void*>(&Detour_IsPreloading),
+                kIsPreloadingPrologue,
+                sizeof(kIsPreloadingPrologue),
+                true);
+        }
+    } else {
+        prepOnInit = g.onInitDetour.PrepareDynamic(
+            g.trampolinePool,
+            onInitTarget,
+            reinterpret_cast<void*>(&Detour_CopyrightOnInit),
+            true,
+            false);
+        if (prepOnInit) {
+            prepIsPreloading = g.isPreloadingDetour.PrepareDynamic(
+                g.trampolinePool,
+                isPreloadingTarget,
+                reinterpret_cast<void*>(&Detour_IsPreloading),
+                true,
+                false);
+        }
+    }
+
+    if (!prepOnInit || !prepIsPreloading) {
+        g.isPreloadingDetour.DiscardPrepared();
+        g.onInitDetour.DiscardPrepared();
+        g.trampolinePool.Destroy();
+        CopyStatus(!prepOnInit
+            ? "CopyrightWidget::OnInit prologue verification failed (0 hooks installed)"
+            : "ULevelManager::IsPreloading prologue verification failed (0 hooks installed)");
+        Log(g.status, true);
+        return false;
+    }
+
+    if (!g.trampolinePool.LockReadExec()) {
+        g.isPreloadingDetour.DiscardPrepared();
+        g.onInitDetour.DiscardPrepared();
+        g.trampolinePool.Destroy();
+        CopyStatus("failed locking trampoline pool PAGE_EXECUTE_READ");
+        Log(g.status, true);
+        return false;
+    }
+
+    if (!g.onInitDetour.Commit()) {
+        g.isPreloadingDetour.DiscardPrepared();
+        g.onInitDetour.DiscardPrepared();
+        g.trampolinePool.Destroy();
+        CopyStatus("failed committing CopyrightWidget::OnInit detour");
+        Log(g.status, true);
+        return false;
+    }
+
+    if (!g.isPreloadingDetour.Commit()) {
+        g.onInitDetour.Uninstall();
+        g.isPreloadingDetour.DiscardPrepared();
+        g.trampolinePool.Destroy();
+        CopyStatus("failed committing ULevelManager::IsPreloading detour (rolled back)");
+        Log(g.status, true);
+        return false;
+    }
+
+    char msg[240]{};
+    std::snprintf(
+        msg, sizeof(msg),
+        "Installed 2 hooks: CopyrightWidget::OnInit (0x%08X, %s, %uB, SetPage=0x%08X) + ULevelManager::IsPreloading (0x%08X, %s, %uB)",
+        static_cast<unsigned>(g.onInitRva),
+        g.onInitDetour.ModeString(),
+        static_cast<unsigned>(g.onInitDetour.StolenLen()),
+        static_cast<unsigned>(g.setPageRva),
+        static_cast<unsigned>(g.isPreloadingRva),
+        g.isPreloadingDetour.ModeString(),
+        static_cast<unsigned>(g.isPreloadingDetour.StolenLen()));
+    Log(msg, true);
     return true;
 }
 
@@ -246,16 +558,17 @@ void ResolvePathsAndConfig() {
 
 bool Initialize() {
     if (g.initialized) {
-        return g.buildVerified && g.enabled;
+        return g.buildVerified && g.enabled &&
+               g.onInitDetour.IsInstalled() && g.isPreloadingDetour.IsInstalled();
     }
     g.initialized = true;
     g.gameBase = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
     ResolvePathsAndConfig();
-    Log("SkipIntro v1.1.0 initializing", true);
+    Log("SkipIntro v1.2.0 initializing", true);
     if (g.hasOutdatedIni) {
         const std::string warn =
             "WARN: Outdated SkipIntro.ini detected (" + g.outdatedDetail +
-            ") — please replace SkipIntro.ini with v1.1.0 (use [General], SkipLogos, VerboseLog).";
+            ") — please replace SkipIntro.ini with v1.2.0 (use [General], SkipLogos, VerboseLog).";
         Log(warn.c_str(), true);
     }
 
@@ -269,58 +582,131 @@ bool Initialize() {
         g.permanentFailure = true;
         return false;
     }
-    CopyStatus("ready; waiting for CopyrightWidget");
+    if (!InstallHooks()) {
+        g.permanentFailure = true;
+        return false;
+    }
+    CopyStatus("ready (OnInit + IsPreloading hooks active)");
     Log(g.status);
     return true;
+}
+
+void Shutdown() {
+    bool canDestroyPool = true;
+    if (g.isPreloadingDetour.IsInstalled()) {
+        std::uint64_t currentDest = 0u;
+        const bool stillHead =
+            g.gameBase != nullptr &&
+            ac7p::TryReadAbsJump(g.gameBase + g.isPreloadingRva, &currentDest) &&
+            currentDest == reinterpret_cast<std::uint64_t>(&Detour_IsPreloading);
+        g.isPreloadingDetour.Uninstall();
+        if (!stillHead) {
+            canDestroyPool = false;
+        }
+    }
+    if (g.onInitDetour.IsInstalled()) {
+        std::uint64_t currentDest = 0u;
+        const bool stillHead =
+            g.gameBase != nullptr &&
+            ac7p::TryReadAbsJump(g.gameBase + g.onInitRva, &currentDest) &&
+            currentDest == reinterpret_cast<std::uint64_t>(&Detour_CopyrightOnInit);
+        g.onInitDetour.Uninstall();
+        if (!stillHead) {
+            canDestroyPool = false;
+        }
+    }
+    if (canDestroyPool) {
+        g.trampolinePool.Destroy();
+    } else {
+        Log("Skipped trampoline pool free (downstream FF 25 chain present)", true);
+    }
+    if (g.log != INVALID_HANDLE_VALUE) {
+        CloseHandle(g.log);
+        g.log = INVALID_HANDLE_VALUE;
+    }
+    g.initialized      = false;
+    g.buildVerified    = false;
+    g.permanentFailure = false;
+    g.applied.store(false, std::memory_order_release);
+    g.preloaderRaceHeld.store(false, std::memory_order_release);
+    CopyStatus("shut down");
 }
 
 enum class ApplyResult {
     Waiting,
     Applied,
     AlreadyFinished,
+    SkippedTemplate,
     InvalidWidget,
     PermanentFailure
 };
 
+// One-shot GameThread fallback in case CopyrightWidget::OnInit already ran
+// before SkipIntro.dll was loaded.
 ApplyResult Apply(void* rawWidget) {
     if (!Initialize()) {
         return ApplyResult::PermanentFailure;
     }
-    if (g.applied) {
+    if (g.applied.load(std::memory_order_acquire)) {
         return ApplyResult::AlreadyFinished;
     }
     auto* widget = static_cast<unsigned char*>(rawWidget);
-    if (!IsReadable(widget, kCopyrightWidgetSize)) {
+    if (!IsReadable(widget, g.minWidgetSize)) {
         CopyStatus("invalid CopyrightWidget address");
         return ApplyResult::InvalidWidget;
     }
 
+    // Reject CDO / archetype templates before writing any fields (non-fatal).
+    std::uint32_t objectFlags = 0u;
+    std::memcpy(&objectFlags, widget + skip_intro::kUObjectFlagsOffset, sizeof(objectFlags));
+    if ((objectFlags & skip_intro::kTemplateObjectFlags) != 0u) {
+        CopyStatus("skipped CopyrightWidget CDO/archetype template");
+        return ApplyResult::SkippedTemplate;
+    }
+
     auto** vtable = *reinterpret_cast<void***>(widget);
-    if (!IsReadable(vtable, kVtableCopyrightTick + sizeof(void*)) ||
-        vtable[kVtableCopyrightTick / sizeof(void*)] !=
-            g.gameBase + kCopyrightTickRva) {
+    bool tickMatched =
+        IsReadable(vtable, kVtableCopyrightTick + sizeof(void*)) &&
+        vtable[kVtableCopyrightTick / sizeof(void*)] == g.gameBase + g.tickRva;
+    if (!tickMatched && g.usingPortableFallback && IsReadable(vtable, 0x0580u)) {
+        for (std::size_t slotOff = 0x0300u; slotOff + sizeof(void*) <= 0x0580u; slotOff += sizeof(void*)) {
+            if (vtable[slotOff / sizeof(void*)] == g.gameBase + g.tickRva) {
+                tickMatched = true;
+                break;
+            }
+        }
+    }
+    if (!tickMatched) {
         CopyStatus("widget identity mismatch (CopyrightWidget tick slot)");
         Log(g.status, true);
         g.permanentFailure = true;
         return ApplyResult::PermanentFailure;
     }
 
-    if (widget[kIsFinished] != 0) {
+    const skip_intro::WidgetApplyStatus status = skip_intro::ApplyCopyrightSkipFields(
+        widget, g.timerSourceOff, g.isFinishedOff, g.endWaitFlagsOff, g.sequenceTimerOff);
+    if (status == skip_intro::WidgetApplyStatus::SkippedTemplate) {
+        CopyStatus("skipped CopyrightWidget CDO/archetype template");
+        return ApplyResult::SkippedTemplate;
+    }
+    if (status == skip_intro::WidgetApplyStatus::AlreadyFinished) {
         CopyStatus("native logo sequence already finished");
         return ApplyResult::AlreadyFinished;
     }
-    if (widget[kIsActive] == 0) {
-        CopyStatus("CopyrightWidget found but not active yet");
-        return ApplyResult::Waiting;
+    if (status == skip_intro::WidgetApplyStatus::AlreadyArmed) {
+        g.applied.store(true, std::memory_order_release);
+        CopyStatus("startup logos already armed for native loader-wait state");
+        return ApplyResult::AlreadyFinished;
     }
 
-    *reinterpret_cast<float*>(widget + kSequenceTimer) =
-        *reinterpret_cast<const float*>(widget + kTimerSource);
-    *reinterpret_cast<std::uint16_t*>(widget + kEndWaitFlags) = 1u;
-
-    g.applied = true;
-    CopyStatus("startup logos advanced to native loader-wait state");
-    Log("STARTUP_LOGOS_SKIPPED_NATIVE_WAIT", true);
+    if (g.setPageRva != 0u) {
+        const FnCopyrightSetPage setPage =
+            reinterpret_cast<FnCopyrightSetPage>(g.gameBase + g.setPageRva);
+        setPage(widget, 7u);
+    }
+    g.applied.store(true, std::memory_order_release);
+    CopyStatus("startup logos advanced to native loader-wait state (fallback)");
+    Log("STARTUP_LOGOS_SKIPPED_FALLBACK", true);
     return ApplyResult::Applied;
 }
 
@@ -407,6 +793,18 @@ int ReturnStatus(void* luaState, bool value, const char* text) {
 
 } // namespace
 
+extern "C" int __cdecl SkipIntro_Init() {
+    return Initialize() ? 1 : 0;
+}
+
+extern "C" void __cdecl SkipIntro_Shutdown() {
+    Shutdown();
+}
+
+extern "C" const char* __cdecl SkipIntro_GetStatus() {
+    return g.status;
+}
+
 extern "C" int __cdecl luaopen_SkipIntro(void* luaState) {
     const bool ready = Initialize();
     return ReturnStatus(luaState, ready, g.status);
@@ -433,15 +831,17 @@ extern "C" int __cdecl lua_SkipIntro_Apply(void* luaState) {
 }
 
 extern "C" int __cdecl lua_SkipIntro_Status(void* luaState) {
-    return ReturnStatus(luaState, g.applied, g.status);
+    return ReturnStatus(luaState, g.applied.load(std::memory_order_acquire), g.status);
 }
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g.self = instance;
         DisableThreadLibraryCalls(instance);
     } else if (reason == DLL_PROCESS_DETACH) {
-        if (g.log != INVALID_HANDLE_VALUE) {
+        if (reserved == nullptr) {
+            Shutdown();
+        } else if (g.log != INVALID_HANDLE_VALUE) {
             CloseHandle(g.log);
             g.log = INVALID_HANDLE_VALUE;
         }

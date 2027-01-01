@@ -1,6 +1,9 @@
--- SkipIntro v1.1.0 by sincerity2103
--- Thin UE4SS v3 shim: locate the live CopyrightWidget on the game thread,
--- then ask the native DLL to advance it to AC7's own loader-wait state.
+-- SkipIntro v1.2.0 by sincerity2103
+-- Thin UE4SS v3 loader for SkipIntro.dll.
+-- Native initialization installs 2 W^X detours (UCopyrightWidget::OnInit +
+-- ULevelManager::IsPreloading) so startup logos are collapsed via SetPage(7)
+-- before Frame 0 and AC7 finishes preloading MainMenu cleanly with zero loading
+-- screen flash. A single one-shot GameThread fallback handles late-loaded widgets.
 
 local TAG = "[SkipIntro] "
 
@@ -45,13 +48,6 @@ if ready ~= true then
 end
 log("Title-screen auto-accept is intentionally disabled (no verified safe accept surface yet).")
 
-local state = {
-    done = false,
-    pending = false,
-    attempts = 0,
-    last_message = nil,
-}
-
 local function valid(object)
     if object == nil then
         return false
@@ -60,86 +56,76 @@ local function valid(object)
     return ok and result == true
 end
 
-local function find_live_copyright_widget()
-    local default_ui = StaticFindObject("/Script/Nimbus.Default__UIManagerActor")
-    local copyright_class = StaticFindObject("/Script/Nimbus.CopyrightWidget")
-    if not valid(default_ui) or not valid(copyright_class) then
-        return nil
-    end
-
-    local ok_manager, manager = pcall(function()
-        return default_ui:GetCurrentUIManagerActor()
-    end)
-    if not ok_manager or not valid(manager) or manager.MenuWidgetArray == nil then
-        return nil
-    end
-
-    local found = nil
-    pcall(function()
-        manager.MenuWidgetArray:ForEach(function(_, value)
-            if found ~= nil then
-                return
-            end
-            local widget = value:get()
-            if not valid(widget) or not widget:IsA(copyright_class) then
-                return
-            end
-            if widget:IsVisible() and widget:IsEnableControl() then
-                found = widget
-            end
-        end)
-    end)
-    return found
-end
-
-local function try_skip()
-    local widget = find_live_copyright_widget()
+local function try_apply_widget(widget)
     if not valid(widget) then
-        return
+        return false
+    end
+    local ok_addr, addr = pcall(function() return widget:GetAddress() end)
+    if not ok_addr or addr == nil or addr == 0 then
+        return false
+    end
+    local ok, accepted, message = pcall(apply, addr)
+    if ok and accepted == true then
+        log(tostring(message or "startup logos advanced (fallback)"))
+        return true
+    end
+    return false
+end
+
+local function check_existing_once()
+    if type(status) == "function" then
+        local ok_st, applied = pcall(status)
+        if ok_st and applied == true then
+            return
+        end
     end
 
-    local ok, accepted, message = pcall(apply, widget:GetAddress())
-    message = tostring(message or accepted)
-    if state.last_message ~= message then
-        state.last_message = message
-        log(message)
+    local copyright_class = StaticFindObject("/Script/Nimbus.CopyrightWidget")
+    local default_ui = StaticFindObject("/Script/Nimbus.Default__UIManagerActor")
+
+    if valid(default_ui) and valid(copyright_class) then
+        local ok_manager, manager = pcall(function()
+            return default_ui:GetCurrentUIManagerActor()
+        end)
+        if ok_manager and valid(manager) and manager.MenuWidgetArray ~= nil then
+            local applied = false
+            pcall(function()
+                manager.MenuWidgetArray:ForEach(function(_, value)
+                    if applied then
+                        return
+                    end
+                    local widget = value:get()
+                    if valid(widget) and widget:IsA(copyright_class) then
+                        applied = try_apply_widget(widget)
+                    end
+                end)
+            end)
+            if applied then
+                return
+            end
+        end
     end
-    if not ok then
-        state.done = true
-        log("ERROR: Native apply call failed: " .. tostring(accepted))
-    elseif accepted == true then
-        state.done = true
-    elseif message:find("unsupported", 1, true)
-        or message:find("mismatch", 1, true)
-        or message:find("signatures", 1, true) then
-        state.done = true
+
+    if type(FindAllOf) == "function" then
+        local ok_all, widgets = pcall(FindAllOf, "CopyrightWidget")
+        if ok_all and type(widgets) == "table" then
+            for _, widget in ipairs(widgets) do
+                if try_apply_widget(widget) then
+                    return
+                end
+            end
+        end
+    elseif type(FindFirstOf) == "function" then
+        local ok_one, widget = pcall(FindFirstOf, "CopyrightWidget")
+        if ok_one and valid(widget) then
+            try_apply_widget(widget)
+        end
     end
 end
 
-local function begin_polling()
-    -- UE4SS starts early enough to observe /Game/UI/Menu/Boot, but UObject/UI
-    -- creation is asynchronous. Keep all UObject access on the game thread.
-    LoopAsync(50, function()
-        if state.done then
-            return true
-        end
-        if state.pending then
-            return false
-        end
-        state.pending = true
-        state.attempts = state.attempts + 1
-        ExecuteInGameThread(function()
-            local ok, err = pcall(try_skip)
-            if not ok then
-                state.done = true
-                log("ERROR: Startup probe failed: " .. tostring(err))
-            elseif state.attempts >= 1200 then
-                state.done = true
-                log("WARN: Timed out waiting 60 seconds for the active CopyrightWidget.")
-            end
-            state.pending = false
-        end)
-        return state.done
+if type(ExecuteInGameThread) == "function" then
+    pcall(ExecuteInGameThread, function()
+        pcall(check_existing_once)
     end)
 end
 
@@ -158,5 +144,3 @@ if type(RegisterConsoleCommandHandler) == "function" then
         return true
     end)
 end
-
-begin_polling()
